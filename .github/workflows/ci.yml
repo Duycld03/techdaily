@@ -175,7 +175,7 @@ jobs:
             git reset --hard origin/main
             for i in 1 2 3 4 5; do
               echo "Pulling container images from GHCR (attempt $i/5)..."
-              if docker compose -f docker-compose.prod.yml pull; then
+              if docker compose -f docker-compose.1gb.yml pull; then
                 echo "Images pulled successfully."
                 break
               fi
@@ -186,8 +186,8 @@ jobs:
               echo "Pull failed due to transient network error, retrying in 5 seconds..."
               sleep 5
             done
-            docker compose -f docker-compose.prod.yml up -d --no-build --force-recreate --remove-orphans
-            docker compose -f docker-compose.prod.yml restart nginx
+            docker compose -f docker-compose.1gb.yml up -d --no-build --force-recreate --remove-orphans
+            docker compose -f docker-compose.1gb.yml restart nginx
             docker image prune -f
 
 

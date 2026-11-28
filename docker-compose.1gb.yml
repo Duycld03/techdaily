@@ -56,7 +56,8 @@ services:
       Cors__AllowedOrigins__1: "https://techdaily.duckdns.org"
       # Low-Memory .NET 10 Runtime Invariants
       DOTNET_gcServer: "0"
-      DOTNET_GCHeapHardLimit: "268435456"
+      DOTNET_GCHeapHardLimit: "201326592"
+      Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command: "Warning"
     deploy:
       resources:
         limits:
@@ -76,7 +77,7 @@ services:
       NUXT_PUBLIC_API_BASE_URL: ""
       NUXT_PUBLIC_GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-982684500709-75solmbterlbdvut85btisallcsf83ef.apps.googleusercontent.com}"
       API_INTERNAL_URL: "http://backend:5000"
-      NODE_OPTIONS: "--max-old-space-size=192"
+      NODE_OPTIONS: "--max-old-space-size=112"
     deploy:
       resources:
         limits:
