@@ -3,6 +3,7 @@ import { setActivePinia, createPinia } from 'pinia'
 import { useDailyFocusStore } from '~/stores/useDailyFocusStore'
 
 const explanationRequests = vi.hoisted(() => [] as unknown[])
+const todayFocusRequests = vi.hoisted(() => [] as string[])
 const mockFocusData = {
   question: {
     id: 'q-1',
@@ -41,7 +42,10 @@ const mockFocusData = {
 vi.mock('~/composables/useApiClient', () => ({
   useApiClient: () => ({
     get: vi.fn(async (url: string) => {
-      if (url.includes('/today')) return JSON.parse(JSON.stringify(mockFocusData))
+      if (url.includes('/today')) {
+        todayFocusRequests.push(url)
+        return JSON.parse(JSON.stringify(mockFocusData))
+      }
       throw new Error('Not found')
     }),
     post: vi.fn(async (url: string, body: any) => {
@@ -88,6 +92,7 @@ vi.mock('~/composables/useApiClient', () => ({
 describe('useDailyFocusStore', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    todayFocusRequests.length = 0
   })
 
   it('sends free-text source contextLabel and locale to the explanation API without category aliases', async () => {
@@ -162,5 +167,16 @@ describe('useDailyFocusStore', () => {
     expect(focus.data?.documentChunk?.chapterTitle).toBe('Reactivity Engine')
     expect(focus.data?.documentChunk?.keyTakeaways).toEqual(['Proxy tracks get/set'])
     expect((focus.data as any)?.topic).toBeUndefined()
+  })
+
+  it('deduplicates concurrent identical fetchTodayFocus calls', async () => {
+    const focus = useDailyFocusStore()
+    const first = focus.fetchTodayFocus({ locale: 'vi' })
+    const second = focus.fetchTodayFocus({ locale: 'vi' })
+
+    const [res1, res2] = await Promise.all([first, second])
+    expect(todayFocusRequests).toEqual(['/api/v1/daily/today?locale=vi'])
+    expect(res1?.documentChunk?.id).toBe('c-1')
+    expect(res2?.documentChunk?.id).toBe('c-1')
   })
 })

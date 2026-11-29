@@ -269,4 +269,31 @@ describe('useKnowledgeGraphStore', () => {
     expect(store.selectedNode).toBeNull()
     expect(store.filteredNodes).toHaveLength(8)
   })
+
+  it('deduplicates concurrent non-forced fetchGraph calls into a single API request', async () => {
+    await signIn('account-a')
+    const pending = deferred<KnowledgeGraphResponse>()
+    get.mockReturnValueOnce(pending.promise)
+
+    const store = useKnowledgeGraphStore()
+    const first = store.fetchGraph()
+    const second = store.fetchGraph()
+
+    expect(get).toHaveBeenCalledTimes(1)
+    pending.resolve(mockGraphData)
+    await Promise.all([first, second])
+
+    expect(store.rawData).toEqual(mockGraphData)
+    expect(store.isLoading).toBe(false)
+  })
+
+  it('issues a fresh request when fetchGraph(true) is forced after initial load', async () => {
+    await signIn('account-a')
+    const store = useKnowledgeGraphStore()
+    await store.fetchGraph()
+    expect(get).toHaveBeenCalledTimes(1)
+
+    await store.fetchGraph(true)
+    expect(get).toHaveBeenCalledTimes(2)
+  })
 })

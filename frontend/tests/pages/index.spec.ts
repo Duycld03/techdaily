@@ -59,6 +59,58 @@ describe('pages/index.vue', () => {
     expect(wrapper.text()).toContain('Dashboard Content')
   })
 
+  it('renders loading spinner before initial focus data resolves without mounting HomeBentoDashboard', () => {
+    const focusStore = useDailyFocusStore()
+    focusStore.isLoading = false
+    focusStore.data = null
+    focusStore.error = null
+
+    const wrapper = mount(IndexPage, {
+      global: {
+        stubs: {
+          HomeBentoDashboard: {
+            template: '<div class="bento-dashboard-stub">Dashboard Content</div>'
+          }
+        },
+        mocks: {
+          $t: (key: string) => key
+        }
+      }
+    })
+
+    expect(wrapper.find('.animate-spin').exists()).toBe(true)
+    expect(wrapper.find('.bento-dashboard-stub').exists()).toBe(false)
+  })
+
+  it('renders error fallback and retries loading when initial focus request fails', async () => {
+    const focusStore = useDailyFocusStore()
+    focusStore.isLoading = false
+    focusStore.data = null
+    focusStore.error = 'today.error_load_failed'
+    const fetchSpy = vi.spyOn(focusStore, 'fetchTodayFocus').mockResolvedValue({} as any)
+
+    const wrapper = mount(IndexPage, {
+      global: {
+        stubs: {
+          HomeBentoDashboard: {
+            template: '<div class="bento-dashboard-stub">Dashboard Content</div>'
+          }
+        },
+        mocks: {
+          $t: (key: string) => key
+        }
+      }
+    })
+
+    expect(wrapper.text()).toContain('today.error_load_failed')
+    expect(wrapper.find('.bento-dashboard-stub').exists()).toBe(false)
+
+    fetchSpy.mockClear()
+    await wrapper.find('button').trigger('click')
+    await flushPromises()
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+  })
+
   it('renders loading spinner when loading and data is null', () => {
     const focusStore = useDailyFocusStore()
     focusStore.isLoading = true

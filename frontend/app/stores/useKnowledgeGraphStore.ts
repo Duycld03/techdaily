@@ -53,6 +53,8 @@ export const useKnowledgeGraphStore = defineStore('knowledgeGraph', () => {
   const categoryStore = useCategoryStore()
   const auth = useAuthStore()
   let generation = 0
+  let inFlightGraphRequest: Promise<void> | null = null
+  let inFlightGeneration = -1
   const rawData = ref<KnowledgeGraphResponse | null>(null)
   const isLoading = ref<boolean>(false)
   const error = ref<string | null>(null)
@@ -72,6 +74,8 @@ export const useKnowledgeGraphStore = defineStore('knowledgeGraph', () => {
     [() => auth.user?.id, () => auth.sessionGeneration, () => auth.adminGeneration],
     () => {
       generation++
+      inFlightGraphRequest = null
+      inFlightGeneration = generation
       rawData.value = null
       isLoading.value = false
       error.value = null
@@ -156,27 +160,40 @@ export const useKnowledgeGraphStore = defineStore('knowledgeGraph', () => {
   async function fetchGraph(force = false) {
     auth.init()
     if (rawData.value && !force) return
+    if (!force && inFlightGraphRequest && inFlightGeneration === generation) {
+      return inFlightGraphRequest
+    }
     const currentGeneration = generation
     isLoading.value = true
     error.value = null
-    try {
-      const api = useApiClient()
-      const response = await api.get<KnowledgeGraphResponse>('/api/v1/graph')
-      if (currentGeneration !== generation) return
-      rawData.value = response
-    } catch (err: unknown) {
-      if (currentGeneration !== generation) return
-      if (err && typeof err === 'object' && 'data' in err) {
-        const apiErr = err as { data?: { detail?: string } }
-        error.value = apiErr.data?.detail || 'Failed to load knowledge graph.'
-      } else if (err instanceof Error) {
-        error.value = err.message
-      } else {
-        error.value = 'Failed to load knowledge graph.'
+    const request = (async () => {
+      try {
+        const api = useApiClient()
+        const response = await api.get<KnowledgeGraphResponse>('/api/v1/graph')
+        if (currentGeneration !== generation) return
+        rawData.value = response
+      } catch (err: unknown) {
+        if (currentGeneration !== generation) return
+        if (err && typeof err === 'object' && 'data' in err) {
+          const apiErr = err as { data?: { detail?: string } }
+          error.value = apiErr.data?.detail || 'Failed to load knowledge graph.'
+        } else if (err instanceof Error) {
+          error.value = err.message
+        } else {
+          error.value = 'Failed to load knowledge graph.'
+        }
+      } finally {
+        if (currentGeneration === generation) isLoading.value = false
+        if (inFlightGraphRequest === request) inFlightGraphRequest = null
       }
-    } finally {
-      if (currentGeneration === generation) isLoading.value = false
+    })()
+
+    if (!force) {
+      inFlightGraphRequest = request
+      inFlightGeneration = currentGeneration
     }
+
+    return request
   }
 
   function selectNode(nodeId: string | null) {

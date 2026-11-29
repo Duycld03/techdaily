@@ -27,6 +27,31 @@ public class RefreshTokenService : IRefreshTokenService
         return Convert.ToBase64String(bytes).Replace("+", "-").Replace("/", "_").TrimEnd('=');
     }
 
+    private static (string RawToken, RefreshToken TokenEntity) CreateTokenPair(
+        Guid userId,
+        Guid? familyId,
+        bool isPersistent,
+        int authenticationVersion,
+        DateTimeOffset now)
+    {
+        var rawToken = GenerateRawToken();
+        var tokenHash = HashToken(rawToken);
+
+        var token = new RefreshToken
+        {
+            Id = Guid.NewGuid(),
+            UserId = userId,
+            FamilyId = familyId ?? Guid.NewGuid(),
+            TokenHash = tokenHash,
+            ExpiresAt = now.AddDays(30),
+            IsPersistent = isPersistent,
+            AuthenticationVersion = authenticationVersion,
+            CreatedAt = now
+        };
+
+        return (rawToken, token);
+    }
+
     public async Task<(string RawToken, RefreshToken TokenEntity)> IssueTokenAsync(
         Guid userId,
         Guid? familyId = null,
@@ -34,9 +59,6 @@ public class RefreshTokenService : IRefreshTokenService
         int? authenticationVersion = null,
         CancellationToken ct = default)
     {
-        var rawToken = GenerateRawToken();
-        var tokenHash = HashToken(rawToken);
-
         int authVersion;
         if (authenticationVersion.HasValue)
         {
@@ -49,18 +71,7 @@ public class RefreshTokenService : IRefreshTokenService
             authVersion = user?.AuthenticationVersion ?? 1;
         }
 
-        var token = new RefreshToken
-        {
-            Id = Guid.NewGuid(),
-            UserId = userId,
-            FamilyId = familyId ?? Guid.NewGuid(),
-            TokenHash = tokenHash,
-            ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
-            IsPersistent = isPersistent,
-            AuthenticationVersion = authVersion,
-            CreatedAt = DateTimeOffset.UtcNow
-        };
-
+        var (rawToken, token) = CreateTokenPair(userId, familyId, isPersistent, authVersion, DateTimeOffset.UtcNow);
         await _dbContext.RefreshTokens.AddAsync(token, ct);
         await _dbContext.SaveChangesAsync(ct);
 
@@ -89,7 +100,86 @@ public class RefreshTokenService : IRefreshTokenService
             return Error.Custom("AUTH_INVALID_CREDENTIALS", "Invalid refresh token.");
         }
 
-        if (token.User.Status == AccountStatus.Suspended)
+        var stateResult = await EvaluateTokenStateAsync(token, rawRefreshToken, now, ct);
+        if (stateResult != null)
+        {
+            return stateResult;
+        }
+
+        // Active unused token: insert successor and atomically claim predecessor within a single transaction commit.
+        var expectedAuthVersion = token.User.AuthenticationVersion;
+        var (newRawToken, newToken) = CreateTokenPair(
+            token.UserId,
+            token.FamilyId,
+            token.IsPersistent,
+            expectedAuthVersion,
+            now);
+
+        if (_dbContext is DbContext efContext)
+        {
+            var ownsTransaction = efContext.Database.CurrentTransaction == null;
+            await using var transaction = ownsTransaction
+                ? await efContext.Database.BeginTransactionAsync(ct)
+                : null;
+
+            await _dbContext.RefreshTokens.AddAsync(newToken, ct);
+            await _dbContext.SaveChangesAsync(ct);
+
+            var claimedRows = await _dbContext.RefreshTokens
+                .Where(r => r.Id == token.Id
+                    && r.UsedAt == null
+                    && r.RevokedAt == null
+                    && r.AuthenticationVersion == token.AuthenticationVersion)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(r => r.UsedAt, now)
+                    .SetProperty(r => r.ReplacedByTokenId, newToken.Id)
+                    .SetProperty(r => r.UpdatedAt, now), ct);
+
+            if (claimedRows == 0)
+            {
+                if (transaction != null)
+                {
+                    await transaction.RollbackAsync(ct);
+                }
+                efContext.Entry(newToken).State = EntityState.Detached;
+                await efContext.Entry(token).ReloadAsync(ct);
+                await efContext.Entry(token.User).ReloadAsync(ct);
+
+                var retryEvaluation = await EvaluateTokenStateAsync(token, rawRefreshToken, now, ct);
+                if (retryEvaluation != null)
+                {
+                    return retryEvaluation;
+                }
+
+                return Error.Custom("AUTH_INVALID_CREDENTIALS", "Refresh token state changed concurrently.");
+            }
+
+            if (transaction != null)
+            {
+                await transaction.CommitAsync(ct);
+            }
+
+            await efContext.Entry(token).ReloadAsync(ct);
+        }
+        else
+        {
+            await _dbContext.RefreshTokens.AddAsync(newToken, ct);
+            token.UsedAt = now;
+            token.ReplacedByTokenId = newToken.Id;
+            token.MarkUpdated();
+            await _dbContext.SaveChangesAsync(ct);
+        }
+
+        return (newRawToken, newToken, token.User);
+    }
+
+    private async Task<Result<(string NewRawToken, RefreshToken NewToken, User User)>?> EvaluateTokenStateAsync(
+        RefreshToken token,
+        string rawRefreshToken,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (token.User!.Status == AccountStatus.Suspended)
         {
             return Error.Custom("AUTH_ACCOUNT_SUSPENDED", "Account is suspended.");
         }
@@ -108,50 +198,38 @@ public class RefreshTokenService : IRefreshTokenService
         {
             return Error.Custom("AUTH_REFRESH_TOKEN_EXPIRED", "Refresh token has expired.");
         }
-        // Check if token was already used
-        if (token.UsedAt != null)
+
+        if (token.UsedAt == null)
         {
-            // 60-second multi-tab grace window
-            if (now - token.UsedAt.Value <= TimeSpan.FromSeconds(60) && token.ReplacedByTokenId.HasValue)
-            {
-                var successor = await _dbContext.RefreshTokens
-                    .FirstOrDefaultAsync(r => r.Id == token.ReplacedByTokenId.Value, ct);
-
-                if (successor != null && successor.RevokedAt == null && successor.ExpiresAt > now && successor.AuthenticationVersion == token.User.AuthenticationVersion)
-                {
-                    // Return valid successor context for concurrent tab
-                    return (rawRefreshToken, successor, token.User!);
-                }
-            }
-            // Outside grace window: Reuse detected -> revoke entire family!
-            var familyTokens = await _dbContext.RefreshTokens
-                .Where(r => r.FamilyId == token.FamilyId && r.RevokedAt == null)
-                .ToListAsync(ct);
-
-            foreach (var t in familyTokens)
-            {
-                t.RevokedAt = now;
-                t.MarkUpdated();
-            }
-            await _dbContext.SaveChangesAsync(ct);
-
-            return Error.Custom("AUTH_TOKEN_REUSE_DETECTED", "Refresh token reuse detected. Session terminated.");
+            return null;
         }
 
-        // Active unused token: Issue successor and rotate
-        var (newRawToken, newToken) = await IssueTokenAsync(
-            token.UserId,
-            token.FamilyId,
-            token.IsPersistent,
-            authenticationVersion: token.User.AuthenticationVersion,
-            ct: ct);
-        token.UsedAt = now;
-        token.ReplacedByTokenId = newToken.Id;
-        token.MarkUpdated();
+        // 60-second multi-tab grace window
+        if (now - token.UsedAt.Value <= TimeSpan.FromSeconds(60) && token.ReplacedByTokenId.HasValue)
+        {
+            var successor = await _dbContext.RefreshTokens
+                .FirstOrDefaultAsync(r => r.Id == token.ReplacedByTokenId.Value, ct);
 
+            if (successor != null && successor.RevokedAt == null && successor.ExpiresAt > now && successor.AuthenticationVersion == token.User.AuthenticationVersion)
+            {
+                // Return valid successor context for concurrent tab
+                return (rawRefreshToken, successor, token.User);
+            }
+        }
+
+        // Outside grace window: Reuse detected -> revoke entire family!
+        var familyTokens = await _dbContext.RefreshTokens
+            .Where(r => r.FamilyId == token.FamilyId && r.RevokedAt == null)
+            .ToListAsync(ct);
+
+        foreach (var t in familyTokens)
+        {
+            t.RevokedAt = now;
+            t.MarkUpdated();
+        }
         await _dbContext.SaveChangesAsync(ct);
 
-        return (newRawToken, newToken, token.User!);
+        return Error.Custom("AUTH_TOKEN_REUSE_DETECTED", "Refresh token reuse detected. Session terminated.");
     }
 
     public async Task RevokeFamilyAsync(string rawRefreshToken, CancellationToken ct = default)

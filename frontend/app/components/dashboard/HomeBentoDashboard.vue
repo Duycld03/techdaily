@@ -20,6 +20,15 @@ import { useKnowledgeGraphStore } from '~/stores/useKnowledgeGraphStore'
 import { useNotesStore } from '~/stores/useNotesStore'
 import BentoDashboardLayout from '~/components/layout/BentoDashboardLayout.vue'
 
+const props = withDefaults(
+  defineProps<{
+    prefetched?: boolean
+  }>(),
+  {
+    prefetched: false
+  }
+)
+
 const emit = defineEmits<{
   (e: 'startReading'): void
   (e: 'startScenario'): void
@@ -212,6 +221,7 @@ const totalEdges = computed(() => {
 })
 
 onMounted(() => {
+  if (props.prefetched) return
   if (!reviewStore.deckStatistics?.totalCards && typeof reviewStore.fetchDeckCards === 'function') {
     reviewStore.fetchDeckCards({ pageSize: 1, countOnly: true }).catch(() => {})
   }

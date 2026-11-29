@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { useApiClient } from '~/composables/useApiClient'
+import { useAuthStore } from '~/stores/useAuthStore'
 import { useToast } from '~/composables/useToast'
 import { useApiError } from '~/composables/useApiError'
 
@@ -74,6 +75,7 @@ export interface TodayFocusResponse {
 }
 
 export const useDailyFocusStore = defineStore('dailyFocus', () => {
+  const auth = useAuthStore()
   const data = ref<TodayFocusResponse | null>(null)
   const isLoading = ref(false)
   const isSubmitting = ref(false)
@@ -81,12 +83,13 @@ export const useDailyFocusStore = defineStore('dailyFocus', () => {
   const isGeneratingQuestion = ref(false)
   const error = ref<string | null>(null)
   const { formatError } = useApiError()
+  const inFlightFocusRequests = new Map<string, Promise<TodayFocusResponse | undefined>>()
 
-  async function fetchTodayFocus(
+  function fetchTodayFocus(
     params?: { bookId?: string; chunkOrder?: number; date?: string; locale?: string } | string,
     legacyDate?: string,
     legacyLocale: string = 'en'
-  ) {
+  ): Promise<TodayFocusResponse | undefined> {
     let bookId: string | undefined
     let chunkOrder: number | undefined
     let date: string | undefined
@@ -105,37 +108,59 @@ export const useDailyFocusStore = defineStore('dailyFocus', () => {
       date = legacyDate
       locale = legacyLocale
     }
+
+    const query = new URLSearchParams()
+    if (bookId) query.append('bookId', bookId)
+    if (chunkOrder !== undefined && chunkOrder !== null) query.append('chunkOrder', chunkOrder.toString())
+    if (date) query.append('date', date)
+    if (locale) query.append('locale', locale)
+
+    const requestKey = `${auth.sessionGeneration}:${query.toString()}`
+    const existingRequest = inFlightFocusRequests.get(requestKey)
+    if (existingRequest) {
+      return existingRequest
+    }
+
+    const requestGeneration = auth.sessionGeneration
     isLoading.value = true
     error.value = null
-    try {
-      const api = useApiClient()
-      const query = new URLSearchParams()
-      if (bookId) query.append('bookId', bookId)
-      if (chunkOrder !== undefined && chunkOrder !== null) query.append('chunkOrder', chunkOrder.toString())
-      if (date) query.append('date', date)
-      if (locale) query.append('locale', locale)
+    const request = (async () => {
+      try {
+        const api = useApiClient()
+        const res = await api.get<TodayFocusResponse>(`/api/v1/daily/today?${query.toString()}`)
+        if (requestGeneration !== auth.sessionGeneration) return undefined
+        if (res?.drill && typeof res.drill.status === 'string') {
+          const statusStr = res.drill.status.toLowerCase()
+          if (statusStr === 'reviewed') res.drill.status = 2
+          else if (statusStr === 'submitted') res.drill.status = 1
+          else if (statusStr === 'skipped') res.drill.status = 3
+          else res.drill.status = 0
+        }
+        data.value = res
+        isGeneratingQuestion.value = res.isGeneratingQuestion ?? false
 
-      const res = await api.get<TodayFocusResponse>(`/api/v1/daily/today?${query.toString()}`)
-      if (res?.drill && typeof res.drill.status === 'string') {
-        const statusStr = res.drill.status.toLowerCase()
-        if (statusStr === 'reviewed') res.drill.status = 2
-        else if (statusStr === 'submitted') res.drill.status = 1
-        else if (statusStr === 'skipped') res.drill.status = 3
-        else res.drill.status = 0
+        if (res.isGeneratingQuestion && res.documentChunk?.id) {
+          fetchChunkChallenge(res.documentChunk.id)
+        }
+
+        return res
+      } catch (err: unknown) {
+        if (requestGeneration === auth.sessionGeneration) {
+          error.value = formatError(err, 'today.error_load_failed')
+        }
+        return undefined
+      } finally {
+        if (requestGeneration === auth.sessionGeneration) {
+          isLoading.value = false
+        }
+        if (inFlightFocusRequests.get(requestKey) === request) {
+          inFlightFocusRequests.delete(requestKey)
+        }
       }
-      data.value = res
-      isGeneratingQuestion.value = res.isGeneratingQuestion ?? false
+    })()
 
-      if (res.isGeneratingQuestion && res.documentChunk?.id) {
-        fetchChunkChallenge(res.documentChunk.id)
-      }
-
-      return res
-    } catch (err: unknown) {
-      error.value = formatError(err, 'today.error_load_failed')
-    } finally {
-      isLoading.value = false
-    }
+    inFlightFocusRequests.set(requestKey, request)
+    return request
   }
 
   async function switchBook(bookId: string, locale: string = 'en') {

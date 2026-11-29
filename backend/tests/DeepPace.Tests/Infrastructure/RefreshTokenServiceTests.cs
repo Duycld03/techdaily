@@ -98,4 +98,33 @@ public class RefreshTokenServiceTests : IDisposable
         var familyTokens = await db.RefreshTokens.Where(t => t.FamilyId == token1.FamilyId).ToListAsync();
         familyTokens.Should().OnlyContain(t => t.RevokedAt != null);
     }
+
+    [Fact]
+    public async Task RotateTokenAsync_WhenClaimedConcurrentlyBeforeCommit_DoesNotLeaveOrphanedSuccessor()
+    {
+        using var db1 = new DeepPaceDbContext(_options);
+        using var db2 = new DeepPaceDbContext(_options);
+        var svc1 = NewService(db1);
+        var svc2 = NewService(db2);
+
+        var (rawToken1, token1) = await svc1.IssueTokenAsync(_userId);
+
+        // Simulate a concurrent caller rotating token1 after svc2 already loaded it
+        var staleContextToken = await db2.RefreshTokens
+            .Include(r => r.User)
+            .FirstAsync(r => r.Id == token1.Id);
+        staleContextToken.Should().NotBeNull();
+
+        var firstRotation = await svc1.RotateTokenAsync(rawToken1);
+        firstRotation.IsSuccess.Should().BeTrue();
+
+        // Now rotate via db2 where the tracked entity still had UsedAt == null in memory
+        var secondRotation = await svc2.RotateTokenAsync(rawToken1);
+        secondRotation.IsSuccess.Should().BeTrue("within 60s grace window the reload path returns the existing successor");
+        secondRotation.Value.NewToken.Id.Should().Be(firstRotation.Value.NewToken.Id);
+
+        // Exactly 2 tokens should exist in this family (token1 + single successor), zero orphans
+        var familyTokens = await db1.RefreshTokens.Where(t => t.FamilyId == token1.FamilyId).ToListAsync();
+        familyTokens.Should().HaveCount(2);
+    }
 }
