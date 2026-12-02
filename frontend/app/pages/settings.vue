@@ -18,13 +18,13 @@ import {
   EyeOff,
   Lock,
   Target,
-  Palette
+  Palette,
+  RefreshCw
 } from 'lucide-vue-next'
 import AppSelect from '~/components/common/AppSelect.vue'
 import AppTimePicker from '~/components/common/AppTimePicker.vue'
 import MasterDetailLayout from '~/components/layout/MasterDetailLayout.vue'
-import { useProfileStore } from '~/stores/useProfileStore'
-import { useInterviewQuizStore } from '~/stores/useInterviewQuizStore'
+import { useProfileStore, type UserProfile } from '~/stores/useProfileStore'
 import { useAuthStore } from '~/stores/useAuthStore'
 import { useWebPush } from '~/composables/useWebPush'
 import { ApiError } from '~/composables/useApiClient'
@@ -39,13 +39,22 @@ const toast = useToast()
 const { formatError } = useApiError()
 
 const profileStore = useProfileStore()
-const quizStore = useInterviewQuizStore()
 const authStore = useAuthStore()
 
 export type SettingsTab = 'general' | 'notifications' | 'security'
 const validTabs: SettingsTab[] = ['general', 'notifications', 'security']
+const DEFAULT_MASTERY_TRACK = 'Deep Work & Focus Practitioner'
 
-const activeTab = ref<SettingsTab>('general')
+function resolveTab(tabQuery: unknown): SettingsTab {
+  const raw = Array.isArray(tabQuery) ? tabQuery[0] : tabQuery
+  if (raw === 'profile' || raw === 'general') return 'general'
+  if (typeof raw === 'string' && validTabs.includes(raw as SettingsTab)) {
+    return raw as SettingsTab
+  }
+  return 'general'
+}
+
+const activeTab = ref<SettingsTab>(resolveTab(route.query.tab))
 
 function setTab(tab: SettingsTab | 'profile') {
   const targetTab: SettingsTab = tab === 'profile' ? 'general' : tab
@@ -180,74 +189,122 @@ const {
 const showBraveGuide = ref(false)
 const isSendingTest = ref(false)
 
-onMounted(async () => {
-  // 1. Resolve deep-link query tab
-  const queryTab = route.query.tab as string
-  if (queryTab === 'profile' || queryTab === 'general') {
-    activeTab.value = 'general'
-  } else if (queryTab && validTabs.includes(queryTab as SettingsTab)) {
-    activeTab.value = queryTab as SettingsTab
+function getCachedProfileForActiveUser(): UserProfile | null {
+  const cached = profileStore.profile
+  if (!cached) return null
+  if (authStore.user?.id && cached.id && cached.id !== authStore.user.id) {
+    return null
   }
+  return cached
+}
 
-  // 2. Auto-detect browser timezone
+const initialCachedProfile = getCachedProfileForActiveUser()
+const isProfileReady = ref(Boolean(initialCachedProfile))
+const isPushStatusReady = ref(false)
+const profileLoadFailed = ref(false)
+const hasProfileEdits = ref(false)
+const hasScheduleEdits = ref(false)
+let isApplyingProfile = false
+
+function detectBrowserTimezone(): string | null {
   try {
-    const detectedTz = Intl.DateTimeFormat().resolvedOptions().timeZone
-    if (detectedTz) {
-      timeZone.value = detectedTz
-      registerTimezone(detectedTz, 'Local')
-    }
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null
   } catch {
-    // fallback to UTC
+    return null
   }
+}
 
-  // 3. Fetch profile and stats
-  const [profileData] = await Promise.all([
+function applyProfileToForm(user: UserProfile, options: { respectDirty?: boolean } = {}) {
+  isApplyingProfile = true
+  try {
+    if (!options.respectDirty || !hasProfileEdits.value) {
+      name.value = user.name || ''
+      targetRole.value = user.targetRole || DEFAULT_MASTERY_TRACK
+      dailyGoalMinutes.value = user.dailyGoalMinutes || 10
+    }
+
+    if (!options.respectDirty || !hasScheduleEdits.value) {
+      if (user.preferredStudyTime) {
+        preferredStudyTime.value = user.preferredStudyTime
+      }
+      if (user.streakAlertTime) {
+        streakAlertTime.value = user.streakAlertTime
+      }
+      if (user.timeZone) {
+        timeZone.value = user.timeZone
+        registerTimezone(user.timeZone, 'Saved')
+      } else {
+        const detectedTz = detectBrowserTimezone()
+        if (detectedTz) {
+          timeZone.value = detectedTz
+          registerTimezone(detectedTz, 'Local')
+        }
+      }
+    }
+  } finally {
+    isApplyingProfile = false
+  }
+}
+
+if (initialCachedProfile) {
+  applyProfileToForm(initialCachedProfile)
+}
+
+watch([name, targetRole, dailyGoalMinutes], () => {
+  if (!isApplyingProfile && isProfileReady.value) {
+    hasProfileEdits.value = true
+  }
+}, { flush: 'sync' })
+
+watch([preferredStudyTime, streakAlertTime, timeZone], () => {
+  if (!isApplyingProfile && isProfileReady.value) {
+    hasScheduleEdits.value = true
+  }
+}, { flush: 'sync' })
+
+async function hydrateSettings() {
+  profileLoadFailed.value = false
+  const hadCachedProfile = isProfileReady.value
+
+  const checkPushTask = (async () => {
+    try {
+      await checkSubscriptionStatus()
+    } finally {
+      isPushStatusReady.value = true
+    }
+  })()
+
+  const [profileResult] = await Promise.allSettled([
     profileStore.fetchProfile(),
-    quizStore.fetchStats()
+    checkPushTask
   ])
 
-  if (profileData?.user) {
-    name.value = profileData.user.name || ''
-    targetRole.value = profileData.user.targetRole || 'Senior Engineer'
-    dailyGoalMinutes.value = profileData.user.dailyGoalMinutes || 10
-
-    if (profileData.user.preferredStudyTime) {
-      preferredStudyTime.value = profileData.user.preferredStudyTime
-    }
-    if (profileData.user.streakAlertTime) {
-      streakAlertTime.value = profileData.user.streakAlertTime
-    }
-    if (profileData.user.timeZone) {
-      timeZone.value = profileData.user.timeZone
-      registerTimezone(profileData.user.timeZone, 'Saved')
+  const fetchedUser = profileResult.status === 'fulfilled' ? profileResult.value?.user : undefined
+  if (fetchedUser) {
+    applyProfileToForm(fetchedUser, { respectDirty: hadCachedProfile })
+    isProfileReady.value = true
+    profileLoadFailed.value = false
+  } else {
+    const fallbackCached = getCachedProfileForActiveUser()
+    if (fallbackCached) {
+      applyProfileToForm(fallbackCached, { respectDirty: hadCachedProfile })
+      isProfileReady.value = true
+      profileLoadFailed.value = false
+    } else {
+      profileLoadFailed.value = true
     }
   }
+}
 
-  // 4. Check push subscription status
-  await checkSubscriptionStatus()
-
-  // 5. Brave push check
-  const brave = typeof navigator !== 'undefined'
-    ? (navigator as Navigator & { brave?: { isBrave?: () => Promise<boolean> } }).brave
-    : undefined
-  if (typeof brave?.isBrave === 'function') {
-    brave.isBrave().then((isB: boolean) => {
-      if (isB && !isSubscribed.value) {
-        showBraveGuide.value = true
-      }
-    }).catch(() => {})
-  }
+onMounted(() => {
+  void hydrateSettings()
 })
 
 // Watch query for browser back/forward
 watch(
   () => route.query.tab,
   (newTab) => {
-    if (newTab === 'profile' || newTab === 'general') {
-      activeTab.value = 'general'
-    } else if (newTab && validTabs.includes(newTab as SettingsTab)) {
-      activeTab.value = newTab as SettingsTab
-    }
+    activeTab.value = resolveTab(newTab)
   }
 )
 
@@ -261,6 +318,7 @@ async function handleSaveSchedule() {
       streakAlertTime: streakAlertTime.value,
       timeZone: timeZone.value
     })
+    hasScheduleEdits.value = false
     toast.success(t('settings.schedule_saved_success'))
   } catch (err: unknown) {
     toast.error(formatError(err, 'settings.schedule_saved_failed'))
@@ -278,6 +336,7 @@ async function handleProfileSave() {
       dailyGoalMinutes: dailyGoalMinutes.value,
       timeZone: timeZone.value
     })
+    hasProfileEdits.value = false
     toast.success(t('profile.save_success'))
   } catch (err: unknown) {
     toast.error(formatError(err, 'profile.save_failed'))
@@ -319,6 +378,7 @@ async function handleTogglePush() {
       toast.success(t('settings.web_push_disabled_desc'))
     } else {
       await subscribeUser()
+      showBraveGuide.value = false
       await profileStore.updateProfile({ isPushEnabled: true, timeZone: timeZone.value })
       toast.success(t('settings.web_push_enabled_desc'))
     }
@@ -444,8 +504,28 @@ async function handleTimezoneChange(newTz: string | number) {
 
         <!-- Content Panel: Clean borderless layout matching Image #1 -->
         <template #content>
+          <!-- Shared Initial Profile Load Error Fallback -->
+          <div
+            v-if="profileLoadFailed && !isProfileReady"
+            data-testid="settings-load-error"
+            class="max-w-3xl p-4 rounded-xl border border-rose-500/20 bg-rose-500/5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div class="flex items-center gap-2.5 text-sm text-rose-600 dark:text-rose-400">
+              <AlertCircle class="w-4 h-4 shrink-0" />
+              <span>{{ $t('settings.profile_load_failed') }}</span>
+            </div>
+            <button
+              type="button"
+              @click="hydrateSettings"
+              class="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw class="w-3.5 h-3.5 shrink-0" />
+              <span>{{ $t('common.retry') }}</span>
+            </button>
+          </div>
+
           <!-- TAB 1: GENERAL (Learning Preferences & Profile) -->
-          <div v-if="activeTab === 'general'" class="space-y-6 max-w-3xl">
+          <div v-else-if="activeTab === 'general'" class="space-y-6 max-w-3xl">
             <!-- Section Header from Image #1 -->
             <div>
               <h2 class="text-base sm:text-lg font-bold text-slate-900 dark:text-white tracking-tight">
@@ -473,13 +553,41 @@ async function handleTimezoneChange(newTz: string | number) {
               </div>
 
               <div class="flex items-center gap-2 shrink-0">
-                <span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-brand-500/10 text-brand-600 dark:text-brand-400 border border-brand-500/20">
+                <span
+                  v-if="isProfileReady"
+                  data-testid="settings-role-badge"
+                  class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-brand-500/10 text-brand-600 dark:text-brand-400 border border-brand-500/20 whitespace-nowrap shrink-0"
+                >
                   {{ targetRole }}
                 </span>
+                <span
+                  v-else-if="!profileLoadFailed"
+                  class="h-5 w-28 rounded-md bg-slate-200/80 dark:bg-white/[0.08] animate-pulse"
+                  aria-hidden="true"
+                />
               </div>
             </div>
 
-            <form @submit.prevent="handleProfileSave" class="space-y-5">
+            <!-- General Tab Skeleton (First Uncached Hydration) -->
+            <div
+              v-if="!isProfileReady"
+              data-testid="settings-general-skeleton"
+              class="space-y-5 animate-pulse"
+              aria-busy="true"
+            >
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div v-for="idx in 6" :key="idx" class="space-y-2">
+                  <div class="h-3.5 w-28 rounded bg-slate-200/80 dark:bg-white/[0.08]" />
+                  <div class="h-10 w-full rounded-xl bg-slate-200/70 dark:bg-white/[0.06]" />
+                </div>
+              </div>
+              <div class="h-[72px] w-full rounded-xl bg-slate-200/70 dark:bg-white/[0.06]" />
+              <div class="flex justify-end pt-2">
+                <div class="h-10 w-36 rounded-xl bg-slate-200/80 dark:bg-white/[0.08]" />
+              </div>
+            </div>
+
+            <form v-else @submit.prevent="handleProfileSave" class="space-y-5">
               <!-- 2-Column Grid: Exactly matching Image #1 -->
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <!-- Row 1: Difficulty track & Daily goal -->
@@ -615,14 +723,36 @@ async function handleTimezoneChange(newTz: string | number) {
               </p>
             </div>
 
-            <!-- Brave Alert Callout -->
+            <!-- Notifications Tab Skeleton (Waiting for Profile + Push Status) -->
+            <div
+              v-if="!isProfileReady || !isPushStatusReady"
+              data-testid="settings-notifications-skeleton"
+              class="space-y-6 animate-pulse"
+              aria-busy="true"
+            >
+              <div class="h-[72px] w-full rounded-xl bg-slate-200/70 dark:bg-white/[0.06]" />
+              <div class="space-y-3 pt-2">
+                <div class="h-3.5 w-36 rounded bg-slate-200/80 dark:bg-white/[0.08]" />
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div class="h-[116px] w-full rounded-xl bg-slate-200/70 dark:bg-white/[0.06]" />
+                  <div class="h-[116px] w-full rounded-xl bg-slate-200/70 dark:bg-white/[0.06]" />
+                </div>
+              </div>
+              <div class="flex justify-end pt-2">
+                <div class="h-10 w-44 rounded-xl bg-slate-200/80 dark:bg-white/[0.08]" />
+              </div>
+            </div>
+
+            <template v-else>
+            <!-- Brave Alert Callout (On-Demand Only when Subscription is Blocked) -->
             <div
               v-if="showBraveGuide"
-              class="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 space-y-1.5 text-xs text-amber-700 dark:text-amber-300"
+              data-testid="brave-push-guide"
+              class="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 space-y-1.5 text-sm text-amber-700 dark:text-amber-300"
             >
               <div class="flex items-center gap-2 font-bold">
                 <AlertCircle class="w-4 h-4 shrink-0 text-amber-500" />
-                <span>Brave Browser Push Service Required</span>
+                <span>{{ $t('settings.brave_push_service_title') }}</span>
               </div>
               <p class="leading-relaxed">
                 {{ $t('settings.brave_push_service_blocked') }}
@@ -716,13 +846,14 @@ async function handleTimezoneChange(newTz: string | number) {
                 type="button"
                 @click="handleSaveSchedule"
                 :disabled="isSavingSchedule"
-                class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-500 text-white font-bold text-xs sm:text-sm shadow-md transition-all active:scale-[0.98] disabled:opacity-50 cursor-pointer"
+                class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-500 text-white font-bold text-xs sm:text-sm shadow-md transition-all active:scale-[0.98] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Loader2 v-if="isSavingSchedule" class="w-3.5 h-3.5 animate-spin" />
                 <Save v-else class="w-3.5 h-3.5 shrink-0" :stroke-width="1.5" />
                 <span>{{ isSavingSchedule ? $t('profile.saving') : $t('settings.btn_save_schedule') }}</span>
               </button>
             </div>
+            </template>
           </div>
 
           <!-- TAB 3: SECURITY (Account & Password) -->
@@ -736,6 +867,23 @@ async function handleTimezoneChange(newTz: string | number) {
               </p>
             </div>
 
+            <!-- Security Tab Skeleton (First Uncached Hydration) -->
+            <div
+              v-if="!isProfileReady"
+              data-testid="settings-security-skeleton"
+              class="space-y-4 animate-pulse"
+              aria-busy="true"
+            >
+              <div v-for="idx in 3" :key="idx" class="space-y-2">
+                <div class="h-3.5 w-32 rounded bg-slate-200/80 dark:bg-white/[0.08]" />
+                <div class="h-10 w-full rounded-xl bg-slate-200/70 dark:bg-white/[0.06]" />
+              </div>
+              <div class="flex justify-end pt-2">
+                <div class="h-10 w-40 rounded-xl bg-slate-200/80 dark:bg-white/[0.08]" />
+              </div>
+            </div>
+
+            <template v-else>
             <!-- Google OAuth Banner -->
             <div
               v-if="profileStore.profile?.isGoogleLinked && !profileStore.profile?.hasPassword"
@@ -849,6 +997,7 @@ async function handleTimezoneChange(newTz: string | number) {
                 </button>
               </div>
             </form>
+            </template>
           </div>
         </template>
       </MasterDetailLayout>

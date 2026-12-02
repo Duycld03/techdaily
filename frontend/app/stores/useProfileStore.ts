@@ -95,6 +95,8 @@ export const useProfileStore = defineStore('profile', () => {
       authStore.updateUser({
         name: updated.name,
         preferredLocale: updated.preferredLocale,
+        targetRole: updated.targetRole,
+        dailyGoalMinutes: updated.dailyGoalMinutes,
         avatarUrl: updated.avatarUrl
       })
 
@@ -133,6 +135,15 @@ export const useProfileStore = defineStore('profile', () => {
     }
   }
 
+  function reset() {
+    profile.value = null
+    stats.value = null
+    isLoading.value = false
+    isUpdating.value = false
+    error.value = null
+    successMessage.value = null
+  }
+
   return {
     profile,
     stats,
@@ -142,6 +153,7 @@ export const useProfileStore = defineStore('profile', () => {
     successMessage,
     fetchProfile,
     updateProfile,
-    changePassword
+    changePassword,
+    reset
   }
 })

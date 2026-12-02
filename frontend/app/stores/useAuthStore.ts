@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed, shallowRef } from 'vue'
 import { useApiClient } from '~/composables/useApiClient'
+import { useProfileStore } from '~/stores/useProfileStore'
 import { CLIENT_STORAGE, browserStorage, isCurrentSessionToken, profileForToken, readCanonicalSession, type RoleDescriptor } from '~/utils/clientStorage'
 import { browserMigrationEnvironment, clearLegacyCredentials, commitSessionChange, retireLegacyIdentity } from '~/utils/legacyStorageMigration'
 
@@ -9,6 +10,8 @@ export interface AuthUser {
   email: string
   name: string
   preferredLocale: string
+  targetRole?: string
+  dailyGoalMinutes?: number
   avatarUrl?: string
   role?: RoleDescriptor
 }
@@ -50,6 +53,7 @@ export const useAuthStore = defineStore('auth', () => {
       pending = commitSessionChange(env, epoch, cleanup)
     }
     try { useCatalogStore().cleanup() } catch { /* Pinia may be unavailable in isolated tests. */ }
+    try { useProfileStore().reset() } catch { /* Pinia may be unavailable in isolated tests. */ }
     return pending
   }
 
@@ -71,6 +75,7 @@ export const useAuthStore = defineStore('auth', () => {
     token.value = null
     user.value = null
     isInitialized.value = true
+    try { useProfileStore().reset() } catch { /* Pinia may be unavailable in isolated tests. */ }
   }
   const isPersistentSession = ref(false)
 
@@ -157,6 +162,7 @@ export const useAuthStore = defineStore('auth', () => {
     if (resolvedUser?.id !== user.value?.id) {
       sessionGeneration.value++
       adminGeneration.value++
+      try { useProfileStore().reset() } catch { /* Pinia may be unavailable in isolated tests. */ }
     }
     const generation = sessionGeneration.value
     isPersistentSession.value = remember

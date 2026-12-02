@@ -13,6 +13,22 @@ const mockSubscribeUser = vi.fn()
 const mockUnsubscribeUser = vi.fn()
 const mockCheckSubscriptionStatus = vi.fn()
 const mockIsSubscribed = ref(true)
+const mockIsPushSupported = ref(true)
+const mockApiGet = vi.fn(async (_url: string) => ({
+  user: {
+    id: 'usr-1',
+    email: 'test@deeppace.test',
+    name: 'Test User',
+    preferredLocale: 'en',
+    targetRole: 'Deep Work & Focus Practitioner',
+    dailyGoalMinutes: 10,
+    preferredStudyTime: '08:00',
+    streakAlertTime: '20:00',
+    timeZone: 'UTC',
+    hasPassword: true,
+    isGoogleLinked: false
+  }
+}))
 
 vi.mock('~/composables/useApiClient', () => ({
   ApiError: class ApiError extends Error {
@@ -30,7 +46,7 @@ vi.mock('~/composables/useApiClient', () => ({
     }
   },
   useApiClient: () => ({
-    get: vi.fn(async () => ({ user: { preferredStudyTime: '08:00', streakAlertTime: '20:00', timeZone: 'UTC' } })),
+    get: mockApiGet,
     post: vi.fn(),
     put: vi.fn()
   })
@@ -38,7 +54,7 @@ vi.mock('~/composables/useApiClient', () => ({
 
 vi.mock('~/composables/useWebPush', () => ({
   useWebPush: () => ({
-    isPushSupported: ref(true),
+    isPushSupported: mockIsPushSupported,
     isSubscribed: mockIsSubscribed,
     isLoading: ref(false),
     checkSubscriptionStatus: mockCheckSubscriptionStatus,
@@ -410,5 +426,348 @@ describe('SettingsPage Unified Navigation & Account Tabs', () => {
     })
     await flushPromises()
     expect(localStorage.getItem('techdaily-auto-advance-cards')).toBeNull()
+  })
+})
+
+describe('SettingsPage Zero-Flash Hydration & On-Demand Brave Guidance', () => {
+  const originalUseRoute = (globalThis as Record<string, unknown>).useRoute
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    const toast = useToast()
+    toast.clear()
+    mockIsSubscribed.value = false
+    mockIsPushSupported.value = true
+    ;(globalThis as Record<string, unknown>).useRoute = originalUseRoute
+  })
+
+  it('renders skeleton before profile loads, blocks premature form rendering, and populates persisted values in one render without calling quiz stats', async () => {
+    let resolveProfile!: (val: unknown) => void
+    mockApiGet.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveProfile = resolve })
+    )
+
+    const wrapper = mount(SettingsPage, {
+      global: {
+        stubs: {
+          ThemeToggle: true,
+          LocaleSelector: true,
+          AppTimePicker: true
+        }
+      }
+    })
+
+    // Before fetch resolves: skeleton is shown, form & hardcoded role badge are absent
+    expect(wrapper.find('[data-testid="settings-general-skeleton"]').exists()).toBe(true)
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="settings-role-badge"]').exists()).toBe(false)
+
+    // Verify no unused quiz stats call was fired
+    expect(mockApiGet).toHaveBeenCalledTimes(1)
+    expect(mockApiGet).toHaveBeenCalledWith('/api/v1/user/profile')
+
+    resolveProfile({
+      user: {
+        id: 'u-42',
+        email: 'duy@deeppace.test',
+        name: 'Duy nguyễn',
+        preferredLocale: 'vi',
+        targetRole: 'Mid-Level Engineer',
+        dailyGoalMinutes: 15,
+        preferredStudyTime: '07:30',
+        streakAlertTime: '21:00',
+        timeZone: 'Asia/Ho_Chi_Minh',
+        hasPassword: true,
+        isGoogleLinked: false
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="settings-general-skeleton"]').exists()).toBe(false)
+    expect(wrapper.find('form').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-role-badge"]').text()).toBe('Mid-Level Engineer')
+    expect((wrapper.find('input[type="text"]').element as HTMLInputElement).value).toBe('Duy nguyễn')
+  })
+
+  it('hydrates immediately from cached profileStore on revisit and preserves in-progress edits during background revalidation', async () => {
+    const profileStore = useProfileStore()
+    profileStore.profile = {
+      id: 'u-42',
+      email: 'duy@deeppace.test',
+      name: 'Duy nguyễn',
+      preferredLocale: 'vi',
+      targetRole: 'Mid-Level Engineer',
+      dailyGoalMinutes: 15,
+      preferredStudyTime: '07:30',
+      streakAlertTime: '21:00',
+      timeZone: 'Asia/Ho_Chi_Minh',
+      hasPassword: true,
+      isGoogleLinked: false
+    }
+
+    let resolveBgFetch!: (val: unknown) => void
+    mockApiGet.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveBgFetch = resolve })
+    )
+
+    const wrapper = mount(SettingsPage, {
+      global: {
+        stubs: {
+          ThemeToggle: true,
+          LocaleSelector: true,
+          AppTimePicker: true
+        }
+      }
+    })
+
+    // Immediate form render with cached values, no skeleton
+    expect(wrapper.find('[data-testid="settings-general-skeleton"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="settings-role-badge"]').text()).toBe('Mid-Level Engineer')
+    const nameInput = wrapper.find('input[type="text"]')
+    expect((nameInput.element as HTMLInputElement).value).toBe('Duy nguyễn')
+
+    // User starts typing before background revalidation resolves
+    await nameInput.setValue('Duy Edited')
+
+    resolveBgFetch({
+      user: {
+        ...profileStore.profile,
+        name: 'Duy Server Old'
+      }
+    })
+    await flushPromises()
+
+    // In-progress edit must not be clobbered
+    expect((wrapper.find('input[type="text"]').element as HTMLInputElement).value).toBe('Duy Edited')
+  })
+
+  it('updates pristine cached form fields when background revalidation returns newer server data', async () => {
+    const profileStore = useProfileStore()
+    profileStore.profile = {
+      id: 'u-42',
+      email: 'duy@deeppace.test',
+      name: 'Duy Cached',
+      preferredLocale: 'vi',
+      targetRole: 'Mid-Level Engineer',
+      dailyGoalMinutes: 10,
+      preferredStudyTime: '08:00',
+      streakAlertTime: '20:00',
+      timeZone: 'Asia/Ho_Chi_Minh',
+      hasPassword: true,
+      isGoogleLinked: false
+    }
+
+    let resolveBgFetch!: (val: unknown) => void
+    mockApiGet.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveBgFetch = resolve })
+    )
+
+    const wrapper = mount(SettingsPage, {
+      global: {
+        stubs: {
+          ThemeToggle: true,
+          LocaleSelector: true,
+          AppTimePicker: true
+        }
+      }
+    })
+
+    expect((wrapper.find('input[type="text"]').element as HTMLInputElement).value).toBe('Duy Cached')
+
+    // User has not edited anything; background revalidation delivers fresher server data
+    resolveBgFetch({
+      user: {
+        ...profileStore.profile,
+        name: 'Duy Fresh From Server',
+        targetRole: 'Staff Engineer'
+      }
+    })
+    await flushPromises()
+
+    expect((wrapper.find('input[type="text"]').element as HTMLInputElement).value).toBe('Duy Fresh From Server')
+    expect(wrapper.find('[data-testid="settings-role-badge"]').text()).toBe('Staff Engineer')
+  })
+
+  it('shows localized error fallback with retry when initial profile load fails', async () => {
+    mockApiGet.mockRejectedValueOnce(new Error('Network down'))
+
+    const wrapper = mount(SettingsPage, {
+      global: {
+        stubs: {
+          ThemeToggle: true,
+          LocaleSelector: true,
+          AppTimePicker: true
+        }
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="settings-load-error"]').exists()).toBe(true)
+    expect(wrapper.find('form').exists()).toBe(false)
+
+    // Retry succeeds
+    mockApiGet.mockResolvedValueOnce({
+      user: {
+        id: 'u-42',
+        email: 'duy@deeppace.test',
+        name: 'Recovered User',
+        preferredLocale: 'en',
+        targetRole: '',
+        dailyGoalMinutes: 10,
+        preferredStudyTime: '08:00',
+        streakAlertTime: '20:00',
+        timeZone: 'UTC',
+        hasPassword: true,
+        isGoogleLinked: false
+      }
+    })
+
+    const retryBtn = wrapper.find('[data-testid="settings-load-error"] button')
+    await retryBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="settings-load-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="settings-role-badge"]').text()).toBe('Deep Work & Focus Practitioner')
+    expect((wrapper.find('input[type="text"]').element as HTMLInputElement).value).toBe('Recovered User')
+  })
+
+  it('resolves deep-linked route.query.tab synchronously without flashing general tab', async () => {
+    ;(globalThis as Record<string, unknown>).useRoute = () => ({
+      path: '/settings',
+      params: {},
+      query: { tab: 'security' }
+    })
+
+    let resolveProfile!: (val: unknown) => void
+    mockApiGet.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveProfile = resolve })
+    )
+
+    const wrapper = mount(SettingsPage, {
+      global: {
+        stubs: {
+          ThemeToggle: true,
+          LocaleSelector: true,
+          AppTimePicker: true
+        }
+      }
+    })
+
+    // Immediately on Security tab skeleton, never General tab
+    expect(wrapper.find('[data-testid="settings-security-skeleton"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-general-skeleton"]').exists()).toBe(false)
+
+    resolveProfile({
+      user: {
+        id: 'u-1',
+        email: 'sec@deeppace.test',
+        name: 'Sec User',
+        preferredLocale: 'en',
+        targetRole: 'Mid-Level Engineer',
+        dailyGoalMinutes: 10,
+        hasPassword: true,
+        isGoogleLinked: false
+      }
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="settings-security-skeleton"]').exists()).toBe(false)
+    expect(wrapper.findAll('input[type="password"]').length).toBe(3)
+  })
+
+  it('does not inject Brave banner proactively on mount and displays localized Brave guidance only when push subscription is blocked', async () => {
+    ;(globalThis as Record<string, unknown>).useRoute = () => ({
+      path: '/settings',
+      params: {},
+      query: { tab: 'notifications' }
+    })
+
+    Object.defineProperty(globalThis.navigator, 'brave', {
+      value: { isBrave: vi.fn(async () => true) },
+      configurable: true
+    })
+
+    try {
+      const wrapper = mount(SettingsPage, {
+        global: {
+          stubs: {
+            ThemeToggle: true,
+            LocaleSelector: true,
+            AppTimePicker: true
+          }
+        }
+      })
+      await flushPromises()
+
+      // Even on Brave with isSubscribed=false, guide must NOT appear proactively on mount
+      expect(wrapper.find('[data-testid="brave-push-guide"]').exists()).toBe(false)
+
+      // Attempt to enable push -> blocked by Brave
+      mockSubscribeUser.mockRejectedValueOnce(new Error('settings.brave_push_service_blocked'))
+      const pushSwitch = wrapper.find('button[role="switch"]')
+      expect(pushSwitch.exists()).toBe(true)
+      await pushSwitch.trigger('click')
+      await flushPromises()
+
+      const guide = wrapper.find('[data-testid="brave-push-guide"]')
+      expect(guide.exists()).toBe(true)
+      expect(guide.text()).toContain('settings.brave_push_service_title')
+      expect(guide.text()).toContain('settings.brave_push_service_blocked')
+
+      // Subsequent successful subscription clears the guide
+      mockSubscribeUser.mockResolvedValueOnce(true)
+      const profileStore = useProfileStore()
+      vi.spyOn(profileStore, 'updateProfile').mockResolvedValueOnce({
+        id: 'usr-1',
+        email: 'test@deeppace.test',
+        name: 'Test User',
+        preferredLocale: 'en',
+        targetRole: 'Deep Work & Focus Practitioner',
+        dailyGoalMinutes: 10,
+        isPushEnabled: true
+      })
+      await pushSwitch.trigger('click')
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="brave-push-guide"]').exists()).toBe(false)
+    } finally {
+      Reflect.deleteProperty(globalThis.navigator, 'brave')
+    }
+  })
+
+  it('gates Notifications tab on push status readiness so unsupported warning does not flash before check completes', async () => {
+    ;(globalThis as Record<string, unknown>).useRoute = () => ({
+      path: '/settings',
+      params: {},
+      query: { tab: 'notifications' }
+    })
+
+    mockIsPushSupported.value = false
+    let resolveCheck!: () => void
+    mockCheckSubscriptionStatus.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { resolveCheck = () => resolve(false) })
+    )
+
+    const wrapper = mount(SettingsPage, {
+      global: {
+        stubs: {
+          ThemeToggle: true,
+          LocaleSelector: true,
+          AppTimePicker: true
+        }
+      }
+    })
+
+    // While checkSubscriptionStatus is pending, skeleton shows and unsupported text is NOT rendered
+    expect(wrapper.find('[data-testid="settings-notifications-skeleton"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('settings.web_push_not_supported')
+
+    mockIsPushSupported.value = true
+    resolveCheck()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="settings-notifications-skeleton"]').exists()).toBe(false)
+    expect(wrapper.find('button[role="switch"]').exists()).toBe(true)
   })
 })

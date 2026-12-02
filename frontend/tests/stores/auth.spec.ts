@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useAuthStore } from '~/stores/useAuthStore'
+import { useProfileStore } from '~/stores/useProfileStore'
 
 // Mock useApiClient composable
 const mockSessionToken = `e30.${btoa(JSON.stringify({ sub: 'u-1', exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`
@@ -335,6 +336,43 @@ describe('useAuthStore', () => {
       expect(localStorage.getItem('deeppace_token')).toBe(activeToken)
       expect(auth.user?.email).toBe('canonical@deeppace.test')
       expect(localStorage.getItem('techdaily_token')).toBe(activeToken)
+    })
+
+    it('resets cached profileStore on clearSession and when switching accounts via setSession', async () => {
+      const auth = useAuthStore()
+      const profileStore = useProfileStore()
+      const userAToken = `e30.${btoa(JSON.stringify({ sub: 'u-1', exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`
+      const userBToken = `e30.${btoa(JSON.stringify({ sub: 'u-2', exp: Math.floor(Date.now() / 1000) + 3600 }))}.signature`
+
+      await auth.setSession(userAToken, { id: 'u-1', email: 'a@deeppace.test', name: 'User A', preferredLocale: 'en' })
+      profileStore.profile = {
+        id: 'u-1',
+        email: 'a@deeppace.test',
+        name: 'User A',
+        preferredLocale: 'en',
+        targetRole: 'Mid-Level Engineer',
+        dailyGoalMinutes: 10,
+        hasPassword: true,
+        isGoogleLinked: false
+      }
+
+      await auth.clearSession()
+      expect(profileStore.profile).toBeNull()
+
+      await auth.setSession(userAToken, { id: 'u-1', email: 'a@deeppace.test', name: 'User A', preferredLocale: 'en' })
+      profileStore.profile = {
+        id: 'u-1',
+        email: 'a@deeppace.test',
+        name: 'User A',
+        preferredLocale: 'en',
+        targetRole: 'Mid-Level Engineer',
+        dailyGoalMinutes: 10,
+        hasPassword: true,
+        isGoogleLinked: false
+      }
+
+      await auth.setSession(userBToken, { id: 'u-2', email: 'b@deeppace.test', name: 'User B', preferredLocale: 'vi' })
+      expect(profileStore.profile).toBeNull()
     })
   })
 })

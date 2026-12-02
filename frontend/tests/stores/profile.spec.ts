@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useProfileStore } from '~/stores/useProfileStore'
+import { useAuthStore } from '~/stores/useAuthStore'
 
 const mockProfile = {
   user: {
@@ -103,5 +104,42 @@ describe('useProfileStore', () => {
     const res = await store.changePassword(null, 'BrandNewGooglePassword123!')
     expect(res.message).toBe('Password updated successfully.')
     expect(store.profile?.hasPassword).toBe(true)
+  })
+
+  it('synchronizes targetRole and dailyGoalMinutes back to authStore on updateProfile', async () => {
+    const authStore = useAuthStore()
+    authStore.user = {
+      id: 'u-1',
+      email: 'architect@deeppace.test',
+      name: 'Senior Architect',
+      preferredLocale: 'en',
+      targetRole: 'Senior Engineer',
+      dailyGoalMinutes: 10
+    }
+
+    const store = useProfileStore()
+    await store.fetchProfile()
+    await store.updateProfile({
+      name: 'Staff Architect',
+      targetRole: 'Mid-Level Engineer',
+      dailyGoalMinutes: 30
+    })
+
+    expect(authStore.user?.name).toBe('Staff Architect')
+    expect(authStore.user?.targetRole).toBe('Mid-Level Engineer')
+    expect(authStore.user?.dailyGoalMinutes).toBe(30)
+  })
+
+  it('clears cached profile and stats on reset()', async () => {
+    const store = useProfileStore()
+    await store.fetchProfile()
+    expect(store.profile).not.toBeNull()
+    expect(store.stats).not.toBeNull()
+
+    store.reset()
+    expect(store.profile).toBeNull()
+    expect(store.stats).toBeNull()
+    expect(store.error).toBeNull()
+    expect(store.successMessage).toBeNull()
   })
 })

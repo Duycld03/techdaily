@@ -64,6 +64,8 @@ export interface SessionProfile {
   email: string
   name: string
   preferredLocale: string
+  targetRole?: string
+  dailyGoalMinutes?: number
   avatarUrl?: string
   role?: RoleDescriptor
 }

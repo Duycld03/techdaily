@@ -1069,6 +1069,8 @@
     "select_timezone": "Select timezone",
     "select_theme": "Select theme",
     "select_language": "Select language",
+    "profile_load_failed": "Could not load your profile settings. Please try again.",
+    "brave_push_service_title": "Brave Browser Push Service Required",
     "brave_push_service_blocked": "Brave browser blocks Google push services by default. Please enable 'Use Google services for push messaging' at brave://settings/privacy and restart Brave to receive notifications.",
     "web_push_test_btn": "Send Test Push",
     "web_push_test_sending": "Sending...",

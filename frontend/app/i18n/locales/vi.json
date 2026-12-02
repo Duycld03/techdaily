@@ -1069,6 +1069,8 @@
     "select_timezone": "Chọn múi giờ",
     "select_theme": "Chọn chủ đề",
     "select_language": "Chọn ngôn ngữ",
+    "profile_load_failed": "Không thể tải cài đặt hồ sơ của bạn. Vui lòng thử lại.",
+    "brave_push_service_title": "Yêu Cầu Dịch Vụ Push Trên Trình Duyệt Brave",
     "brave_push_service_blocked": "Trình duyệt Brave mặc định chặn dịch vụ push của Google. Vui lòng bật 'Sử dụng dịch vụ của Google cho tin nhắn đẩy' tại brave://settings/privacy và khởi động lại Brave để nhận thông báo.",
     "web_push_test_btn": "Gửi Thông Báo Thử",
     "web_push_test_sending": "Đang gửi...",
